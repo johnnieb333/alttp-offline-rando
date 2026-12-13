@@ -67,6 +67,12 @@ Return to generated seeds and see saved-run progress.
 
 ![My Seeds](docs/offline-rando-screenshots/my-seeds.png)
 
+### Tracker options
+
+Choose where the tracker appears and configure its maps, items, and dungeon display.
+
+![Tracker options](docs/offline-rando-screenshots/tracker-options.png)
+
 ### Built-in tracker
 
 See overworld maps, inventory, dungeon status, and remaining checks beside
