@@ -27,12 +27,13 @@ var g_frames: u32 = 0;
 pub const kScale = 2;
 pub const kGameH = emu.kHeight * kScale;
 /// The widest the tracker panel gets; the options decide how wide it is.
-pub const kMaxPanelW = tracker.kMaxWidth * kScale;
+pub const kMaxPanelW = @max(tracker.kMaxWidth, 2 * tracker.kLeftWidth) * kScale;
 /// The widest the game gets: 18:9 adds 96 pixels a side.
 pub const kMaxMargin = 96;
 pub const kMaxGameW = (emu.kWidth + 2 * kMaxMargin) * kScale;
 
 var g_frame: [(emu.kWidth + 2 * kMaxMargin) * emu.kHeight]u32 = @splat(0);
+var g_center_tracker: [tracker.kMaxWidth * kScale * kGameH]u32 = @splat(0);
 /// Widescreen pixels a side, from ExtendedAspectRatio.
 var g_margin: u8 = 0;
 
@@ -49,6 +50,18 @@ pub fn start(alloc: std.mem.Allocator, path: [:0]const u8, mode: tracker.Mode) !
     g_gfx = try alloc.create(tracker.Gfx);
     tracker.loadGfx(g_gfx, g_console.rom());
     g_info = seed_info.read(g_console.rom());
+    const verified_settings = seed_info.settingsForLoadedSeed(alloc, path, g_console.rom());
+    g_info.item_placement = verified_settings.placement;
+    if (verified_settings.legacy_v1) {
+        // V1 sidecars came from the built-in generator connector, whose
+        // ordinary dungeon-items options also set these bits in the ROM.
+        // Custom generators can override those menu bits independently.
+        g_info.verified_big_keys = if (g_info.shuffled_big_keys) .shuffled else .local;
+        g_info.verified_small_keys = if (g_info.shuffled_keys) .shuffled else .local;
+    } else {
+        g_info.verified_big_keys = verified_settings.big_keys;
+        g_info.verified_small_keys = verified_settings.small_keys;
+    }
     g_mode = mode;
     // A seed's own choices, from the options it opened on.
     g_margin = @min(config.g_rando_margin, kMaxMargin);
@@ -116,9 +129,23 @@ fn panelW() usize {
     return tracker.size(config.g_tracker_opts, true).w * kScale;
 }
 
+/// Optional centered-layout test for the standard large tracker.
+fn centeredTracker() bool {
+    const opts = config.g_tracker_opts;
+    const env_center = if (std.c.getenv("ALTTP_CENTER")) |value|
+        std.mem.eql(u8, std.mem.span(value), "1")
+    else
+        false;
+    return (opts.side == .center or env_center) and
+        g_mode == .panel and g_margin == 0 and
+        opts.size == .large and opts.maps == .both and
+        (opts.items or opts.dungeons or opts.counter);
+}
+
 /// The size the game's window draws: the game, plus the panel when it's on.
 pub fn canvasWidth() c_int {
     const w: c_int = @intCast(gameW());
+    if (centeredTracker()) return w + @as(c_int, @intCast(2 * tracker.kLeftWidth * kScale));
     return if (g_mode == .panel) w + @as(c_int, @intCast(panelW())) else w;
 }
 
@@ -277,17 +304,25 @@ pub const Rect = struct { x: usize, y: usize, w: usize, h: usize };
 
 /// Where things are in the frame: the game, the panel when it's beside it,
 /// and the tracker when it's laid over the game.
-pub const Layout = struct { game: Rect, panel: ?Rect, overlay: ?Rect };
+pub const Layout = struct { game: Rect, panel: ?Rect, overlay: ?Rect, panel_right: ?Rect = null };
 
 pub fn layout() Layout {
     const gw = gameW();
     const opts = config.g_tracker_opts;
     // The panel goes on whichever side the options say; the game moves over.
     const pw = if (g_mode == .panel) panelW() else 0;
-    const game_x: usize = if (opts.side == .left) pw else 0;
+    const game_x: usize = if (centeredTracker()) tracker.kLeftWidth * kScale else if (opts.side == .left) pw else 0;
     var out = Layout{ .game = .{ .x = game_x, .y = 0, .w = gw, .h = kGameH }, .panel = null, .overlay = null };
     switch (g_mode) {
-        .panel => out.panel = .{ .x = if (opts.side == .left) 0 else gw, .y = 0, .w = pw, .h = kGameH },
+        .panel => {
+            if (centeredTracker()) {
+                const side = tracker.kLeftWidth * kScale;
+                out.panel = .{ .x = 0, .y = 0, .w = side, .h = kGameH };
+                out.panel_right = .{ .x = side + gw, .y = 0, .w = side, .h = kGameH };
+            } else {
+                out.panel = .{ .x = if (opts.side == .left) 0 else gw, .y = 0, .w = pw, .h = kGameH };
+            }
+        },
         .overlay => {
             // At the game's own pixel size, in the corner the options say.
             const sz = tracker.size(opts, false);
@@ -324,7 +359,38 @@ pub fn draw(pixels: [*]u8, pitch_bytes: usize) void {
         const dst = px[y * pitch + game_x ..];
         for (0..gw) |x| dst[x] = src[x / kScale];
     }
-    if (lay.panel) |p| tracker.draw(.{ .px = px + p.x, .pitch = pitch, .w = p.w, .h = p.h, .scale = kScale }, context(), true);
+    if (centeredTracker()) {
+        const full_w = panelW();
+        const left_w = tracker.kLeftWidth * kScale;
+        const maps_w = full_w - left_w;
+        tracker.draw(.{
+            .px = &g_center_tracker,
+            .pitch = full_w,
+            .w = full_w,
+            .h = kGameH,
+            .scale = kScale,
+        }, context(), true);
+        // The usual map column has unused left padding. Move the maps to
+        // the outer edge and leave the freed side space for the dungeon map.
+        const map_shift = (if (opts.legend) @as(usize, 5) else 2) * kScale;
+        for (0..kGameH) |y| {
+            const src = g_center_tracker[y * full_w ..][0..full_w];
+            const left = px[y * pitch ..][0..left_w];
+            const right = px[y * pitch + left_w + gw ..][0..left_w];
+            @memset(left, src[0]);
+            @memcpy(left[0 .. maps_w - map_shift], src[left_w + map_shift .. full_w]);
+            @memcpy(right, src[0..left_w]);
+        }
+        tracker.drawDungeonMap(.{
+            .px = px + maps_w,
+            .pitch = pitch,
+            .w = left_w - maps_w,
+            .h = kGameH,
+            .scale = kScale,
+        }, context());
+    } else if (lay.panel) |p| {
+        tracker.draw(.{ .px = px + p.x, .pitch = pitch, .w = p.w, .h = p.h, .scale = kScale }, context(), true);
+    }
     if (lay.overlay) |o| {
         const scale: usize = if (opts.overlay_size == .large) kScale else 1;
         const alpha: u32 = @as(u32, @max(opts.opacity, 10)) * 256 / 100;

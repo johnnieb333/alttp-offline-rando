@@ -7,6 +7,7 @@
 //! location are there too, which is what makes a spoiler; this only reads
 //! the handful a player might want to peek at, and only when asked.
 const std = @import("std");
+const fileio = @import("fileio.zig");
 
 pub const kHashIcons = [32][]const u8{
     "Bow",     "Boomerang", "Hookshot", "Bomb",   "Mushroom", "Powder", "Rod",     "Pendant",
@@ -17,6 +18,9 @@ pub const kHashIcons = [32][]const u8{
 
 pub const Medallion = enum { bombos, ether, quake, unknown };
 pub const Prize = enum { unknown, green_pendant, blue_pendant, red_pendant, crystal1, crystal2, crystal3, crystal4, crystal5, crystal6, crystal7 };
+pub const Placement = enum { unknown, basic, advanced };
+pub const BigKeySetting = enum { unknown, local, shuffled };
+pub const VerifiedSettings = struct { placement: Placement = .unknown, big_keys: BigKeySetting = .unknown, small_keys: BigKeySetting = .unknown, legacy_v1: bool = false };
 
 pub const Info = struct {
     title: [21]u8 = @splat(' '),
@@ -24,6 +28,10 @@ pub const Info = struct {
     logic: []const u8 = "?",
     game_type: []const u8 = "?",
     mode: []const u8 = "?",
+    /// Filled only from a verified settings file for the loaded ROM.
+    item_placement: Placement = .unknown,
+    verified_big_keys: BigKeySetting = .unknown,
+    verified_small_keys: BigKeySetting = .unknown,
     goal: []const u8 = "?",
     goal_count: u16 = 0,
     tower_crystals: u8 = 0,
@@ -54,6 +62,92 @@ pub const Info = struct {
         return std.mem.trimEnd(u8, &self.title, " ");
     }
 };
+
+/// Accept the placement only when the sidecar was made for these exact ROM
+/// bytes. It contains no item locations and does not inspect a spoiler.
+pub fn settingsFromSidecar(sidecar: []const u8, rom_file: []const u8) VerifiedSettings {
+    const unknown = VerifiedSettings{};
+    if (sidecar.len > 160) return unknown;
+    var lines = std.mem.splitScalar(u8, sidecar, '\n');
+    const header = lines.next() orelse return unknown;
+    const old = std.mem.eql(u8, header, "ALTTPR-TRACKER-SETTINGS-1");
+    if (!old and !std.mem.eql(u8, header, "ALTTPR-TRACKER-SETTINGS-2")) return unknown;
+    const digest_line = lines.next() orelse return unknown;
+    const placement_line = lines.next() orelse return unknown;
+    if (!std.mem.startsWith(u8, digest_line, "sha256=")) return unknown;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(rom_file, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, digest_line[7..], &hex)) return unknown;
+    const placement: Placement = if (std.mem.eql(u8, placement_line, "placement=basic")) .basic else if (std.mem.eql(u8, placement_line, "placement=advanced")) .advanced else return unknown;
+    var big_keys: BigKeySetting = .unknown;
+    var small_keys: BigKeySetting = .unknown;
+    if (!old) {
+        const value = lines.next() orelse return unknown;
+        if (std.mem.eql(u8, value, "dungeon_items=full")) {
+            big_keys = .shuffled; small_keys = .shuffled;
+        } else if (std.mem.eql(u8, value, "dungeon_items=mcs")) {
+            big_keys = .local; small_keys = .shuffled;
+        } else if (std.mem.eql(u8, value, "dungeon_items=standard") or std.mem.eql(u8, value, "dungeon_items=mc")) {
+            big_keys = .local; small_keys = .local;
+        } else return unknown;
+    }
+    if (lines.next()) |tail| if (tail.len != 0 or lines.next() != null) return unknown;
+    return .{ .placement = placement, .big_keys = big_keys, .small_keys = small_keys, .legacy_v1 = old };
+}
+
+pub fn placementFromSidecar(sidecar: []const u8, rom_file: []const u8) Placement {
+    return settingsFromSidecar(sidecar, rom_file).placement;
+}
+
+pub fn settingsForLoadedSeed(alloc: std.mem.Allocator, path: [:0]const u8, loaded_rom: []const u8) VerifiedSettings {
+    const unknown = VerifiedSettings{};
+    const side_path = std.fmt.allocPrintSentinel(alloc, "{s}.tracker-settings", .{path}, 0) catch return unknown;
+    defer alloc.free(side_path);
+    const f = fileio.fopen(side_path.ptr, "rb") orelse return unknown;
+    defer _ = fileio.fclose(f);
+    var settings: [161]u8 = undefined;
+    const n = fileio.fread(&settings, 1, settings.len, f);
+    if (n > 160) return unknown;
+    const raw = fileio.readWholeFile(alloc, path.ptr) catch return unknown;
+    defer alloc.free(raw);
+    const unheadered = if (raw.len & 0xfffff == 0x200) raw[0x200..] else raw;
+    if (loaded_rom.len < unheadered.len or !std.mem.eql(u8, loaded_rom[0..unheadered.len], unheadered)) return unknown;
+    return settingsFromSidecar(settings[0..n], raw);
+}
+
+pub fn placementForLoadedSeed(alloc: std.mem.Allocator, path: [:0]const u8, loaded_rom: []const u8) Placement {
+    return settingsForLoadedSeed(alloc, path, loaded_rom).placement;
+}
+
+test "placement metadata matches exact seed bytes and rejects corrupt data" {
+    const basic = "ALTTPR-TRACKER-SETTINGS-1\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nplacement=basic\n";
+    const advanced = "ALTTPR-TRACKER-SETTINGS-1\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nplacement=advanced\n";
+    try std.testing.expectEqual(Placement.basic, placementFromSidecar(basic, "abc"));
+    try std.testing.expectEqual(Placement.advanced, placementFromSidecar(advanced, "abc"));
+    try std.testing.expectEqual(Placement.unknown, placementFromSidecar(advanced, "changed"));
+    try std.testing.expectEqual(Placement.unknown, placementFromSidecar("", "abc"));
+    try std.testing.expectEqual(Placement.unknown, placementFromSidecar(basic ++ "extra\n", "abc"));
+    try std.testing.expectEqual(Placement.unknown, placementFromSidecar("ALTTPR-TRACKER-SETTINGS-1\nsha256=abc\nplacement=basic\n", "abc"));
+}
+
+test "sidecar belongs to both the opened file and the loaded seed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const seed_path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}/seed with spaces.sfc", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+    defer alloc.free(seed_path);
+    const side_path = try std.fmt.allocPrintSentinel(alloc, "{s}.tracker-settings", .{seed_path}, 0);
+    defer alloc.free(side_path);
+    const sidecar = "ALTTPR-TRACKER-SETTINGS-1\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nplacement=advanced\n";
+    try fileio.writeWholeFile(seed_path.ptr, "abc");
+    try std.testing.expectEqual(Placement.unknown, placementForLoadedSeed(alloc, seed_path, "abc"));
+    try fileio.writeWholeFile(side_path.ptr, sidecar);
+    try std.testing.expectEqual(Placement.advanced, placementForLoadedSeed(alloc, seed_path, "abcabc"));
+    try std.testing.expectEqual(Placement.unknown, placementForLoadedSeed(alloc, seed_path, "xyz"));
+    try fileio.writeWholeFile(seed_path.ptr, "changed");
+    try std.testing.expectEqual(Placement.unknown, placementForLoadedSeed(alloc, seed_path, "changed"));
+}
 
 /// The ten dungeons with prizes, in the order Info.prizes has them, and
 /// where each one's prize is written.
@@ -261,4 +355,41 @@ test "prizes and medallions decode the way the randomizer writes them" {
     // Too small to be a seed: nothing is guessed.
     const info = read(&@as([16]u8, @splat(0)));
     try std.testing.expectEqualStrings("?", info.goal);
+}
+
+test "verified settings distinguish local and shuffled big keys without trusting stale metadata" {
+    const prefix = "ALTTPR-TRACKER-SETTINGS-2\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nplacement=advanced\n";
+    for ([_][]const u8{ "standard", "mc", "mcs" }) |mode| {
+        var buf: [160]u8 = undefined;
+        const metadata = try std.fmt.bufPrint(&buf, "{s}dungeon_items={s}\n", .{ prefix, mode });
+        const result = settingsFromSidecar(metadata, "abc");
+        try std.testing.expectEqual(BigKeySetting.local, result.big_keys);
+        try std.testing.expectEqual(if (std.mem.eql(u8, mode, "mcs")) BigKeySetting.shuffled else BigKeySetting.local, result.small_keys);
+        try std.testing.expectEqual(Placement.advanced, result.placement);
+        try std.testing.expectEqual(BigKeySetting.unknown, settingsFromSidecar(metadata, "changed").big_keys);
+    }
+    try std.testing.expectEqual(BigKeySetting.shuffled, settingsFromSidecar(prefix ++ "dungeon_items=full\n", "abc").big_keys);
+    try std.testing.expectEqual(BigKeySetting.shuffled, settingsFromSidecar(prefix ++ "dungeon_items=full\n", "abc").small_keys);
+    try std.testing.expectEqual(BigKeySetting.unknown, settingsFromSidecar(prefix ++ "dungeon_items=invalid\n", "abc").big_keys);
+    try std.testing.expectEqual(BigKeySetting.unknown, settingsFromSidecar(prefix ++ "dungeon_items=standard\nextra\n", "abc").big_keys);
+    const old = "ALTTPR-TRACKER-SETTINGS-1\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nplacement=advanced\n";
+    try std.testing.expectEqual(Placement.advanced, settingsFromSidecar(old, "abc").placement);
+    try std.testing.expectEqual(BigKeySetting.unknown, settingsFromSidecar(old, "abc").big_keys);
+}
+
+test "version two metadata is verified against the actual loaded seed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const seed_path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}/seed.sfc", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path }, 0);
+    defer alloc.free(seed_path);
+    const side_path = try std.fmt.allocPrintSentinel(alloc, "{s}.tracker-settings", .{seed_path}, 0);
+    defer alloc.free(side_path);
+    const sidecar = "ALTTPR-TRACKER-SETTINGS-2\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nplacement=advanced\ndungeon_items=standard\n";
+    try fileio.writeWholeFile(seed_path.ptr, "abc");
+    try fileio.writeWholeFile(side_path.ptr, sidecar);
+    try std.testing.expectEqual(BigKeySetting.local, settingsForLoadedSeed(alloc, seed_path, "abcabc").big_keys);
+    try std.testing.expectEqual(BigKeySetting.unknown, settingsForLoadedSeed(alloc, seed_path, "xyz").big_keys);
+    try fileio.writeWholeFile(seed_path.ptr, "changed");
+    try std.testing.expectEqual(BigKeySetting.unknown, settingsForLoadedSeed(alloc, seed_path, "changed").big_keys);
 }

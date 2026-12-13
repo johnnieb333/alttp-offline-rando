@@ -27,6 +27,53 @@ with the extras a modern re-release would have.
 You bring your own US ROM. No game data ships here, and once the assets are
 built the ROM isn't needed again.
 
+## Offline randomizer and tracker
+
+This fork adds offline seed generation using a locally installed ALTTPR
+generator, custom presets, and an expanded in-game tracker. The tracker is
+experimental, and its access logic is still being tested.
+
+**Current offline setup:** This Windows test build uses a separate
+ALTTPR generator at `C:/games/alttpr-offline-test`, with PHP and the generator
+dependencies installed. The connector script is included in
+`integrations/offline-randomizer/`; it belongs in the generator folder when
+setting up the offline randomizer. ROMs, generated seeds, and saves are not
+included.
+
+The original project's release links below are for upstream ALTTP-DX; they
+do not include this fork's changes.
+
+### Randomizer menu
+
+Create a new seed, continue a saved run, or play an ALTTPR.com seed.
+
+![Randomizer menu](docs/offline-rando-screenshots/randomizer-menu.png)
+
+### Seed options
+
+Choose the world, item placement, dungeon items, and other seed settings.
+
+![Seed options](docs/offline-rando-screenshots/seed-options.png)
+
+### Custom presets
+
+Save and load four sets of settings, including sprite selection.
+
+![Custom presets](docs/offline-rando-screenshots/custom-presets.png)
+
+### My Seeds
+
+Return to generated seeds and see saved-run progress.
+
+![My Seeds](docs/offline-rando-screenshots/my-seeds.png)
+
+### Built-in tracker
+
+See overworld maps, inventory, dungeon status, and remaining checks beside
+the game.
+
+![Built-in tracker](docs/offline-rando-screenshots/tracker-title.webp)
+
 ## Download
 
 [Releases](https://github.com/YeOldPress/alttp-dx/releases) have the game and

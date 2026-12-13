@@ -215,9 +215,9 @@ pub const kSettings = [_]Setting{
         .values = &.{ "large", "compact" },
         .labels = &.{ "Large", "Compact" },
     } } },
-    .{ .section = "Randomizer", .key = "TrackerSide", .label = "Panel Side", .kind = .{ .choice = .{
-        .values = &.{ "right", "left" },
-        .labels = &.{ "Right", "Left" },
+    .{ .section = "Randomizer", .key = "TrackerSide", .label = "Tracker Layout", .note = "CENTER: LARGE + BOTH MAPS + 4:3", .kind = .{ .choice = .{
+        .values = &.{ "right", "left", "center" },
+        .labels = &.{ "Right Panel", "Left Panel", "Centered Game" },
     } } },
     .{ .section = "Randomizer", .key = "TrackerItems", .label = "Show Items", .kind = .toggle },
     .{ .section = "Randomizer", .key = "TrackerDungeons", .label = "Show Dungeons", .kind = .toggle },
@@ -1067,9 +1067,10 @@ fn importMsu(alloc: std.mem.Allocator, renderer: *c.SDL_Renderer, ini: *const In
 }
 
 /// The randomizer page's two choices. Only one exists yet.
-const kHubItems = [_][]const u8{ "BUILT-IN RANDOMIZER", "ALTTPR.COM RANDOMIZER" };
+const kHubItems = [_][]const u8{ "BUILT-IN RANDOMIZER", "MY SEEDS", "ALTTPR.COM RANDOMIZER" };
 const kHubBuiltIn = 0;
-const kHubAlttpr = 1;
+const kHubMySeeds = 1;
+const kHubAlttpr = 2;
 
 /// Every gamepad currently plugged in. Held open so their sticks and pads
 /// can be polled each frame, which is what gives held-direction repeat.
@@ -1537,7 +1538,7 @@ fn randoRect() Rect {
 
 /// The randomizer page's two big buttons.
 fn hubRect(i: usize) Rect {
-    return .{ .x = 100, .y = 120 + 120 * @as(f32, @floatFromInt(i)), .w = kWindowW - 200, .h = 84 };
+    return .{ .x = 100, .y = 88 + 100 * @as(f32, @floatFromInt(i)), .w = kWindowW - 200, .h = 84 };
 }
 
 /// Which row of a list sits under a point, as a row position.
@@ -1785,18 +1786,114 @@ fn ctlFinish(ini: *Ini, device: controls.Device, name: []const u8, dirty: *bool)
     return "";
 }
 
+
+const kOfflineMax = 128;
+const kOfflineVisible = 10;
+var g_offline_picker = false;
+var g_offline_count: usize = 0;
+var g_offline_cursor: usize = 0;
+var g_offline_top: usize = 0;
+var g_offline_paths: [kOfflineMax][4096]u8 = undefined;
+var g_offline_lengths: [kOfflineMax]usize = @splat(0);
+var g_offline_status: [kOfflineMax][64]u8 = undefined;
+var g_offline_status_len: [kOfflineMax]usize = @splat(0);
+
+fn refreshOfflineSeeds() bool {
+    const args = [_:null]?[*:0]const u8{
+        "C:/msys64/mingw64/bin/python.exe",
+        "C:/games/alttpr-offline-test/offline_seed_list.py",
+        "--progress",
+    };
+    const process = c.SDL_CreateProcess(@ptrCast(&args), true) orelse return false;
+    defer c.SDL_DestroyProcess(process);
+
+    var size: usize = 0;
+    var code: c_int = -1;
+    const output = c.SDL_ReadProcess(process, &size, &code) orelse return false;
+    defer c.SDL_free(output);
+    if (code != 0) return false;
+
+    g_offline_count = 0;
+    g_offline_cursor = 0;
+    g_offline_top = 0;
+    const text: []const u8 = @as([*]const u8, @ptrCast(output))[0..size];
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, "\r\n");
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const path = line[0..tab];
+        if (path.len == 0 or path.len >= 4096) continue;
+        if (g_offline_count >= kOfflineMax) break;
+        @memcpy(g_offline_paths[g_offline_count][0..path.len], path);
+        g_offline_lengths[g_offline_count] = path.len;
+        const summary = line[tab + 1..];
+        const summary_len = @min(summary.len, 64);
+        @memcpy(g_offline_status[g_offline_count][0..summary_len], summary[0..summary_len]);
+        g_offline_status_len[g_offline_count] = summary_len;
+        g_offline_count += 1;
+    }
+    return true;
+}
+
+fn offlinePath(i: usize) []const u8 {
+    return g_offline_paths[i][0..g_offline_lengths[i]];
+}
+
+fn offlineRowRect(slot: usize) Rect {
+    return .{
+        .x = 40,
+        .y = 92 + 27 * @as(f32, @floatFromInt(slot)),
+        .w = 560,
+        .h = 25,
+    };
+}
+
+fn drawOfflineSeeds(renderer: *c.SDL_Renderer) void {
+    drawText(renderer, 40, 64, kColorSelect, "MY SEEDS");
+    if (g_offline_count == 0) {
+        drawText(renderer, 40, 100, kColorTextDim, "NO OFFLINE SEEDS FOUND");
+        return;
+    }
+
+    for (0..kOfflineVisible) |slot| {
+        const i = g_offline_top + slot;
+        if (i >= g_offline_count) break;
+        const r = offlineRowRect(slot);
+        const path = offlinePath(i);
+        const name = std.fs.path.basename(path);
+        const end = if (std.mem.endsWith(u8, name, ".sfc")) name.len - 4 else name.len;
+        const stem = name[0..end];
+        const id = if (std.mem.lastIndexOfScalar(u8, stem, '_')) |at| stem[at + 1..] else stem;
+        const color = if (i == g_offline_cursor) kColorSelect else kColorText;
+        drawFit(renderer, 48, r.y + 3, color, id, 280);
+        drawFit(renderer, 350, r.y + 3, kColorValue, g_offline_status[i][0..g_offline_status_len[i]], 245);
+    }
+}
+
 /// The choice of randomizer: the built-in one, still to come, and seeds
 /// from alttpr.com.
 fn drawHub(renderer: *c.SDL_Renderer, v: View) void {
+    if (g_preset_page) {
+        drawPresetPage(renderer);
+        return;
+    }
+    if (g_offline_options) {
+        drawOfflineOptions(renderer);
+        return;
+    }
+    if (g_offline_picker) {
+        drawOfflineSeeds(renderer);
+        return;
+    }
     const cx: f32 = kWindowW / 2;
     for (kHubItems, 0..) |label, i| {
         const r = hubRect(i);
         const selected = v.cursor == i;
         const soon = i == kHubBuiltIn;
-        drawButton(renderer, r, if (soon) kColorDisabledBg else kColorRandoBg, selected);
-        drawTextCentered(renderer, cx, r.y + 18, if (soon) kColorTextDim else kColorText, label, kScale);
-        const sub = if (soon) "COMING SOON" else "PLAY A SEED FROM ALTTPR.COM";
-        drawTextCentered(renderer, cx, r.y + 18 + kRowH + 8, if (soon) kColorWarn else kColorValue, sub, kScale);
+        drawButton(renderer, r, kColorRandoBg, selected);
+        drawTextCentered(renderer, cx, r.y + 18, kColorText, label, kScale);
+        const sub = if (soon) "CREATE A NEW SEED" else if (i == kHubMySeeds) "CONTINUE A SAVED RUN" else "PLAY A SEED FROM ALTTPR.COM";
+        drawTextCentered(renderer, cx, r.y + 18 + kRowH + 8, kColorValue, sub, kScale);
     }
 }
 
@@ -1857,6 +1954,7 @@ fn drawSeedBox(renderer: *c.SDL_Renderer) void {
 /// Where the seed lives on alttpr.com: its title is "VT " and its hash.
 fn seedLink(buf: []u8, info: *const seed_info.Info) []const u8 {
     const title = info.titleText();
+    if (std.mem.startsWith(u8, title, "VT OFF")) return "";
     const hash = if (std.mem.startsWith(u8, title, "VT ")) title[3..] else title;
     return std.fmt.bufPrint(buf, "alttpr.com/h/{s}", .{hash}) catch "";
 }
@@ -2296,7 +2394,10 @@ fn drawFooter(renderer: *c.SDL_Renderer, v: View) void {
             drawText(renderer, 40, footer_y + kRowH, kColorTextDim, "BACK B/ESC");
         },
         .hub => {
-            drawText(renderer, 40, footer_y, kColorTextDim, "SELECT A/ENTER");
+            if (g_preset_page and v.status.len != 0)
+                drawText(renderer, 40, footer_y, kColorSection, v.status)
+            else
+                drawText(renderer, 40, footer_y, kColorTextDim, "SELECT A/ENTER");
             drawText(renderer, 40, footer_y + kRowH, kColorTextDim, "BACK B/ESC");
         },
         .controls => if (g_ctl_capture != null) {
@@ -2328,6 +2429,7 @@ fn drawFooter(renderer: *c.SDL_Renderer, v: View) void {
 
     // One line above the footer, in order of what the player most needs to
     // know: what just happened, then that there are edits worth saving.
+    if (g_preset_page and v.screen == .hub) return;
     if (v.status.len != 0)
         drawText(renderer, 40, footer_y - kRowH, kColorSection, v.status)
     else if (v.dirty)
@@ -2688,6 +2790,402 @@ fn loadSeed(path: []const u8) bool {
     var buf: [4200]u8 = undefined;
     g_seed_has_save = fileExists(std.fmt.bufPrint(&buf, "{s}.srm", .{stem}) catch "");
     return true;
+}
+
+
+
+// Four independent custom seed presets, stored beside zelda3.ini.
+var g_preset_page = false;
+var g_preset_slot: usize = 0;
+var g_preset_focus: usize = 0;
+const Preset = struct { values: [12]usize, sprite: [512]u8 = undefined, sprite_len: usize = 0 };
+
+fn presetOpenRect() Rect { return .{ .x = 330, .y = 382, .w = 270, .h = 34 }; }
+fn presetRect(i: usize) Rect {
+    if (i < 4) return .{ .x = 40 + @as(f32, @floatFromInt(i)) * 145, .y = 75, .w = 130, .h = 30 };
+    return .{ .x = 100 + @as(f32, @floatFromInt(i - 4)) * 240, .y = 368, .w = 200, .h = 30 };
+}
+fn presetPath(slot: usize, buf: *[48]u8) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "randomizer-preset-{d}.txt", .{slot + 1}, 0) catch unreachable;
+}
+fn currentPreset() Preset {
+    var p = Preset{ .values = .{ g_option_sword, @intFromBool(g_option_spoiler), g_option_world, @intFromBool(g_option_hints), g_option_goal, g_option_placement, g_option_dungeon_items, g_option_accessibility, g_option_item_pool, g_option_item_functionality, g_option_tower, g_option_ganon } };
+    const name = std.fs.path.basename(selectedSpritePath());
+    if (name.len <= p.sprite.len) { @memcpy(p.sprite[0..name.len], name); p.sprite_len = name.len; }
+    return p;
+}
+fn savePreset(slot: usize) bool {
+    const p = currentPreset();
+    if (selectedSpritePath().len != 0 and p.sprite_len == 0) return false;
+    var path: [48]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
+    const v = p.values;
+    const data = std.fmt.bufPrint(&buffer, "ALTTPDX-PRESET-1\n{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n{s}\n", .{ v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],p.sprite[0..p.sprite_len] }) catch return false;
+    fileio.writeWholeFile(presetPath(slot, &path), data) catch return false;
+    return true;
+}
+fn readPreset(slot: usize) ?Preset {
+    var path: [48]u8 = undefined;
+    const data = fileio.readWholeFile(std.heap.page_allocator, presetPath(slot, &path)) catch return null;
+    defer std.heap.page_allocator.free(data);
+    if (data.len > 2048) return null;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    if (!std.mem.eql(u8, lines.next() orelse return null, "ALTTPDX-PRESET-1")) return null;
+    var nums = std.mem.splitScalar(u8, lines.next() orelse return null, ',');
+    var p = Preset{ .values = undefined };
+    const limits = [_]usize{4,2,3,2,4,2,4,3,3,3,9,9};
+    for (0..12) |i| {
+        p.values[i] = std.fmt.parseInt(usize, nums.next() orelse return null, 10) catch return null;
+        if (p.values[i] >= limits[i]) return null;
+    }
+    if (nums.next() != null) return null;
+    const name = lines.next() orelse return null;
+    if (name.len > p.sprite.len) return null;
+    @memcpy(p.sprite[0..name.len], name); p.sprite_len = name.len;
+    return p;
+}
+fn loadPreset(slot: usize) []const u8 {
+    const p = readPreset(slot) orelse return "EMPTY OR INVALID PRESET";
+    var sprite: usize = 0;
+    if (p.sprite_len != 0) {
+        for (0..g_sprite_count) |i| {
+            if (std.mem.eql(u8, std.fs.path.basename(g_sprite_paths[i][0..g_sprite_lengths[i]]), p.sprite[0..p.sprite_len])) { sprite = i + 1; break; }
+        }
+        if (sprite == 0) return "SAVED SPRITE NOT FOUND";
+    }
+    const v = p.values;
+    g_option_sword=v[0]; g_option_spoiler=v[1] != 0; g_option_world=v[2]; g_option_hints=v[3] != 0;
+    g_option_goal=v[4]; g_option_placement=v[5]; g_option_dungeon_items=v[6]; g_option_accessibility=v[7];
+    g_option_item_pool=v[8]; g_option_item_functionality=v[9]; g_option_tower=v[10]; g_option_ganon=v[11];
+    g_sprite_choice=sprite;
+    return "PRESET LOADED";
+}
+fn drawPresetPage(renderer: *c.SDL_Renderer) void {
+    const slots = [_][]const u8{ "CUSTOM 1", "CUSTOM 2", "CUSTOM 3", "CUSTOM 4", "SAVE", "LOAD" };
+    for (0..6) |i| {
+        const r = presetRect(i);
+        drawButton(renderer, r, kColorRandoBg, g_preset_focus == i);
+        drawTextCentered(renderer, r.x + r.w / 2, r.y + 9, kColorText, slots[i], kScale);
+    }
+    var title: [64]u8 = undefined;
+    drawText(renderer, 40, 116, kColorSelect, std.fmt.bufPrint(&title, "PREVIEW: CUSTOM {d}", .{g_preset_slot + 1}) catch "PREVIEW");
+    const p = readPreset(g_preset_slot) orelse { drawText(renderer, 40, 145, kColorTextDim, "EMPTY OR INVALID SLOT"); return; };
+    const names = [_][]const u8{ "SWORD", "SPOILER", "WORLD", "HINTS", "GOAL", "PLACEMENT", "DUNGEON ITEMS", "ACCESSIBILITY", "ITEM POOL", "ITEM FUNCTION", "TOWER CRYSTALS", "GANON CRYSTALS", "SPRITE" };
+    const swords = [_][]const u8{ "ASSURED", "RANDOMIZED", "VANILLA", "SWORDLESS" };
+    const worlds = [_][]const u8{ "OPEN", "STANDARD", "INVERTED" };
+    const goals = [_][]const u8{ "GANON", "FAST GANON", "DUNGEONS", "PEDESTAL" };
+    const placements = [_][]const u8{ "BASIC", "ADVANCED" };
+    const dungeon = [_][]const u8{ "STANDARD", "MC SHUFFLE", "MCS SHUFFLE", "KEYSANITY" };
+    const access = [_][]const u8{ "100% INVENTORY", "100% LOCATIONS", "NOT GUARANTEED" };
+    const difficulty = [_][]const u8{ "NORMAL", "HARD", "EXPERT" };
+    var number: [16]u8 = undefined;
+    for (0..13) |i| {
+        const y: f32 = 140 + @as(f32, @floatFromInt(i)) * 16;
+        drawTextScaled(renderer, 40, y, kColorText, names[i], 1);
+        const v = p.values;
+        const value: []const u8 = switch (i) {
+            0 => swords[v[0]], 1 => if (v[1] != 0) "ON" else "OFF", 2 => worlds[v[2]], 3 => if (v[3] != 0) "ON" else "OFF",
+            4 => goals[v[4]], 5 => placements[v[5]], 6 => dungeon[v[6]], 7 => access[v[7]], 8 => difficulty[v[8]], 9 => difficulty[v[9]],
+            10,11 => if (v[i] == 8) "RANDOM" else std.fmt.bufPrint(&number, "{d}", .{v[i]}) catch "?",
+            12 => if (p.sprite_len == 0) "DEFAULT LINK" else p.sprite[0..p.sprite_len], else => "",
+        };
+        drawFit(renderer, 250, y, kColorValue, value, 350);
+    }
+}
+
+/// Temporary Windows integration test for the offline generator.
+
+var g_offline_options = false;
+var g_option_cursor: usize = 0;
+var g_option_sword: usize = 1;
+var g_option_spoiler = true;
+var g_option_world: usize = 0;
+var g_option_hints = true;
+var g_option_tower: usize = 7;
+var g_option_ganon: usize = 7;
+var g_option_goal: usize = 0;
+var g_option_placement: usize = 1;
+var g_option_dungeon_items: usize = 0;
+var g_option_accessibility: usize = 0;
+var g_option_item_pool: usize = 0;
+var g_option_item_functionality: usize = 0;
+var g_option_top: usize = 0;
+
+fn optionRect(row: usize) Rect {
+    return .{
+        .x = 40,
+        .y = 90 + 42 * @as(f32, @floatFromInt(row)),
+        .w = 560,
+        .h = 38,
+    };
+}
+
+
+
+const kSpriteMax = 128;
+var g_sprite_count: usize = 0;
+var g_sprite_choice: usize = 0;
+var g_sprite_paths: [kSpriteMax][4096]u8 = undefined;
+var g_sprite_lengths: [kSpriteMax]usize = @splat(0);
+
+fn refreshOfflineSprites() void {
+    g_sprite_count = 0;
+    g_sprite_choice = 0;
+    const args = [_:null]?[*:0]const u8{
+        "C:/msys64/mingw64/bin/python.exe",
+        "C:/games/alttpr-offline-test/offline_sprite_list.py",
+    };
+    const process = c.SDL_CreateProcess(@ptrCast(&args), true) orelse return;
+    defer c.SDL_DestroyProcess(process);
+
+    var size: usize = 0;
+    var code: c_int = -1;
+    const output = c.SDL_ReadProcess(process, &size, &code) orelse return;
+    defer c.SDL_free(output);
+    if (code != 0) return;
+
+    const text: []const u8 = @as([*]const u8, @ptrCast(output))[0..size];
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const path = std.mem.trim(u8, raw, "\r\n");
+        if (path.len == 0 or path.len >= 4096) continue;
+        if (g_sprite_count >= kSpriteMax) break;
+        @memcpy(g_sprite_paths[g_sprite_count][0..path.len], path);
+        g_sprite_lengths[g_sprite_count] = path.len;
+        g_sprite_count += 1;
+    }
+}
+
+fn selectedSpritePath() []const u8 {
+    if (g_sprite_choice == 0) return "";
+    const i = g_sprite_choice - 1;
+    return g_sprite_paths[i][0..g_sprite_lengths[i]];
+}
+
+fn selectedSpriteName() []const u8 {
+    if (g_sprite_choice == 0) return "DEFAULT LINK";
+    const name = std.fs.path.basename(selectedSpritePath());
+    const stem = if (std.mem.endsWith(u8, name, ".zspr")) name[0 .. name.len - 5] else name;
+    if (std.mem.lastIndexOfScalar(u8, stem, '.')) |dot| {
+        const suffix = stem[dot + 1 ..];
+        if (suffix.len > 0) {
+            var digits_only = true;
+            for (suffix) |ch| {
+                if (ch < '0' or ch > '9') digits_only = false;
+            }
+            if (digits_only) return stem[0..dot];
+        }
+    }
+    return stem;
+}
+
+
+var g_preview_choice: usize = std.math.maxInt(usize);
+var g_preview_pixels: [16 * 24]u8 = @splat(0);
+var g_preview_palette: [15]Rgb = undefined;
+var g_preview_valid = false;
+
+fn previewU16(data: []const u8, at: usize) usize {
+    return @as(usize, data[at]) | (@as(usize, data[at + 1]) << 8);
+}
+
+fn previewU32(data: []const u8, at: usize) usize {
+    return previewU16(data, at) | (previewU16(data, at + 2) << 16);
+}
+
+fn previewTile(data: []const u8, sprite_offset: usize, tile: usize, ox: usize, oy: usize) void {
+    for (0..8) |y| {
+        for (0..8) |x| {
+            const mask: u8 = @as(u8, 0x80) >> @intCast(x);
+            const pos = sprite_offset + tile + y * 2;
+            var color: u8 = 0;
+            if (data[pos] & mask != 0) color |= 1;
+            if (data[pos + 1] & mask != 0) color |= 2;
+            if (data[pos + 16] & mask != 0) color |= 4;
+            if (data[pos + 17] & mask != 0) color |= 8;
+            const dx = ox + x;
+            const dy = oy + y;
+            if (dy < 24 and color != 0) g_preview_pixels[dy * 16 + dx] = color;
+        }
+    }
+}
+
+fn previewBlock(data: []const u8, sprite_offset: usize, tile: usize, y: usize) void {
+    previewTile(data, sprite_offset, tile, 0, y);
+    previewTile(data, sprite_offset, tile + 0x20, 8, y);
+    previewTile(data, sprite_offset, tile + 0x200, 0, y + 8);
+    previewTile(data, sprite_offset, tile + 0x220, 8, y + 8);
+}
+
+fn updateSpritePreview() void {
+    if (g_preview_choice == g_sprite_choice) return;
+    g_preview_choice = g_sprite_choice;
+    g_preview_valid = false;
+    g_preview_pixels = @splat(0);
+    if (g_sprite_choice == 0) return;
+
+    var path: [4097:0]u8 = @splat(0);
+    const source = selectedSpritePath();
+    if (source.len == 0 or source.len >= path.len) return;
+    @memcpy(path[0..source.len], source);
+
+    var size: usize = 0;
+    const raw = c.SDL_LoadFile(@ptrCast(&path), &size) orelse return;
+    defer c.SDL_free(raw);
+    const data = @as([*]const u8, @ptrCast(raw))[0..size];
+    if (data.len < 29 or !std.mem.eql(u8, data[0..4], "ZSPR")) return;
+    if (data[4] != 1 or previewU16(data, 21) != 1) return;
+
+    const sprite_offset = previewU32(data, 9);
+    const sprite_size = previewU16(data, 13);
+    const palette_offset = previewU32(data, 15);
+    const palette_size = previewU16(data, 19);
+    if (sprite_size < 0x7000 or sprite_offset > data.len or
+        sprite_size > data.len - sprite_offset) return;
+    if (palette_size < 30 or palette_offset > data.len or
+        palette_size > data.len - palette_offset) return;
+
+    for (0..15) |i| {
+        const color = previewU16(data, palette_offset + i * 2);
+        g_preview_palette[i] = .{
+            .r = @intCast((color & 31) * 8),
+            .g = @intCast(((color >> 5) & 31) * 8),
+            .b = @intCast(((color >> 10) & 31) * 8),
+        };
+    }
+    previewBlock(data, sprite_offset, 0x4c0, 8);
+    previewBlock(data, sprite_offset, 0x40, 0);
+    g_preview_valid = true;
+}
+
+fn drawSpritePreview(renderer: *c.SDL_Renderer, x: f32, y: f32) void {
+    updateSpritePreview();
+    if (!g_preview_valid) return;
+    const scale: f32 = 2;
+    for (0..24) |py| {
+        for (0..16) |px| {
+            const color = g_preview_pixels[py * 16 + px];
+            if (color == 0) continue;
+            fillRect(renderer,
+                x + @as(f32, @floatFromInt(px)) * scale,
+                y + @as(f32, @floatFromInt(py)) * scale,
+                scale, scale, g_preview_palette[color - 1]);
+        }
+    }
+}
+
+fn cycleOption(value: *usize, count: i32, delta: i32) void {
+    value.* = @intCast(@mod(@as(i32, @intCast(value.*)) + delta, count));
+}
+
+
+
+fn optionGenerateRect() Rect {
+    return .{ .x = 330, .y = 424, .w = 270, .h = 42 };
+}
+
+fn drawOfflineOptions(renderer: *c.SDL_Renderer) void {
+    drawText(renderer, 40, 64, kColorSelect, "INTERNAL SEED OPTIONS");
+    drawButton(renderer, presetOpenRect(), kColorRandoBg, g_option_cursor == 14);
+    drawTextCentered(renderer, 465, 391, kColorText, "CUSTOM PRESETS", kScale);
+    const button = optionGenerateRect();
+    drawButton(renderer, button, kColorRandoBg, g_option_cursor == 13);
+    drawTextCentered(renderer, button.x + button.w / 2, button.y + 13, kColorText, "GENERATE SEED", kScale);
+    const labels = [_][]const u8{
+        "SWORD", "SPOILER LOG", "WORLD", "HINTS",
+        "GOAL", "ITEM PLACEMENT", "DUNGEON ITEMS",
+        "ACCESSIBILITY", "ITEM POOL", "ITEM FUNCTION",
+        "SPRITE", "TOWER CRYSTALS", "GANON CRYSTALS", "GENERATE SEED",
+    };
+    const worlds = [_][]const u8{ "OPEN", "STANDARD", "INVERTED" };
+    const swords = [_][]const u8{ "ASSURED", "RANDOMIZED", "VANILLA", "SWORDLESS" };
+    const goals = [_][]const u8{ "GANON", "FAST GANON", "DUNGEONS", "PEDESTAL" };
+    const placements = [_][]const u8{ "BASIC", "ADVANCED" };
+    const dungeon_items = [_][]const u8{ "STANDARD", "MC SHUFFLE", "MCS SHUFFLE", "KEYSANITY" };
+    const accessibility = [_][]const u8{ "100% INVENTORY", "100% LOCATIONS", "NOT GUARANTEED" };
+    const difficulty = [_][]const u8{ "NORMAL", "HARD", "EXPERT" };
+    var tower_buf: [16]u8 = undefined;
+    var ganon_buf: [16]u8 = undefined;
+    const tower = if (g_option_tower == 8) "RANDOM" else
+        std.fmt.bufPrint(&tower_buf, "{d}", .{g_option_tower}) catch "?";
+    const ganon = if (g_option_ganon == 8) "RANDOM" else
+        std.fmt.bufPrint(&ganon_buf, "{d}", .{g_option_ganon}) catch "?";
+
+    for (0..7) |slot| {
+        const i = g_option_top + slot;
+        if (i >= 13) break;
+        const r = optionRect(slot);
+        const color = if (i == g_option_cursor) kColorSelect else kColorText;
+        drawText(renderer, 48, r.y + 10, color, labels[i]);
+        const value: []const u8 = switch (i) {
+            0 => swords[g_option_sword],
+            1 => if (g_option_spoiler) "ON" else "OFF",
+            2 => worlds[g_option_world],
+            3 => if (g_option_hints) "ON" else "OFF",
+            4 => goals[g_option_goal],
+            5 => placements[g_option_placement],
+            6 => dungeon_items[g_option_dungeon_items],
+            7 => accessibility[g_option_accessibility],
+            8 => difficulty[g_option_item_pool],
+            9 => difficulty[g_option_item_functionality],
+            10 => selectedSpriteName(),
+            11 => tower,
+            12 => ganon,
+            else => "",
+        };
+        if (i == 10 and i == g_option_cursor) drawSpritePreview(renderer, 290, r.y - 4);
+        if (value.len > 0) drawFit(renderer, 360, r.y + 10, kColorValue, value, 240);
+    }
+}
+
+fn generateOfflineTest() bool {
+    var sprite_buf: [4200]u8 = undefined;
+    const sprite = std.fmt.bufPrintSentinel(&sprite_buf, "--sprite={s}", .{selectedSpritePath()}, 0) catch return false;
+    var tower_buf: [32]u8 = undefined;
+    var ganon_buf: [32]u8 = undefined;
+    const tower = std.fmt.bufPrintSentinel(&tower_buf, "--tower={d}", .{g_option_tower}, 0) catch return false;
+    const ganon = std.fmt.bufPrintSentinel(&ganon_buf, "--ganon={d}", .{g_option_ganon}, 0) catch return false;
+    const worlds = [_][*:0]const u8{ "--world=open", "--world=standard", "--world=inverted" };
+    const swords = [_][*:0]const u8{ "--sword=assured", "--sword=randomized", "--sword=vanilla", "--sword=swordless" };
+    const goals = [_][*:0]const u8{ "--goal=ganon", "--goal=fast_ganon", "--goal=dungeons", "--goal=pedestal" };
+    const placements = [_][*:0]const u8{ "--placement=basic", "--placement=advanced" };
+    const dungeon_items = [_][*:0]const u8{ "--dungeon-items=standard", "--dungeon-items=mc", "--dungeon-items=mcs", "--dungeon-items=full" };
+    const accessibility = [_][*:0]const u8{ "--accessibility=items", "--accessibility=locations", "--accessibility=none" };
+    const pools = [_][*:0]const u8{ "--item-pool=normal", "--item-pool=hard", "--item-pool=expert" };
+    const functionality = [_][*:0]const u8{ "--item-functionality=normal", "--item-functionality=hard", "--item-functionality=expert" };
+    const args = [_:null]?[*:0]const u8{
+        "C:/msys64/mingw64/bin/python.exe",
+        "C:/games/alttpr-offline-test/offline_connector.py",
+        swords[g_option_sword],
+        worlds[g_option_world],
+        goals[g_option_goal],
+        placements[g_option_placement],
+        dungeon_items[g_option_dungeon_items],
+        accessibility[g_option_accessibility],
+        pools[g_option_item_pool],
+        functionality[g_option_item_functionality],
+        if (g_option_hints) "--hints=on" else "--hints=off",
+        if (g_option_tower == 8) "--tower=random" else tower.ptr,
+        if (g_option_ganon == 8) "--ganon=random" else ganon.ptr,
+        sprite.ptr,
+        if (g_option_spoiler) "--spoiler" else null,
+    };
+    const process = c.SDL_CreateProcess(@ptrCast(&args), true) orelse return false;
+    defer c.SDL_DestroyProcess(process);
+
+    var output_size: usize = 0;
+    var exit_code: c_int = -1;
+    const output = c.SDL_ReadProcess(process, &output_size, &exit_code) orelse return false;
+    defer c.SDL_free(output);
+    if (exit_code != 0) return false;
+
+    const text: []const u8 = @as([*]const u8, @ptrCast(output))[0..output_size];
+    const prefix = "ROM Saved: ";
+    const start = (std.mem.indexOf(u8, text, prefix) orelse return false) + prefix.len;
+    const rest = text[start..];
+    const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const path = std.mem.trim(u8, rest[0..end], " \r\n");
+    return loadSeed(path);
 }
 
 /// Runs the start menu until the player picks Play or leaves. SDL is started
@@ -3235,6 +3733,142 @@ pub fn run(alloc: std.mem.Allocator, seed: ?[]const u8) !Outcome {
             if (g_ach_row < g_ach_top) g_ach_top = g_ach_row;
             if (g_ach_row >= g_ach_top + kAchVisible) g_ach_top = g_ach_row + 1 - kAchVisible;
         } else if (screen == .hub) {
+
+            if (g_preset_page) {
+                if (back) {
+                    g_preset_page = false;
+                    status = "";
+                } else {
+                    if (move != 0) g_preset_focus = @intCast(@mod(@as(i32, @intCast(g_preset_focus)) + move, 6));
+                    if (adjust != 0) g_preset_focus = @intCast(@mod(@as(i32, @intCast(g_preset_focus)) + adjust, 6));
+                    for (0..6) |i| {
+                        if (clicked and presetRect(i).contains(hover_x, hover_y)) {
+                            g_preset_focus = i;
+                            confirm = true;
+                        }
+                    }
+                    if (confirm) {
+                        if (g_preset_focus < 4) {
+                            g_preset_slot = g_preset_focus;
+                            status = "";
+                        } else if (g_preset_focus == 4) {
+                            status = if (savePreset(g_preset_slot)) "PRESET SAVED" else "COULD NOT SAVE PRESET";
+                        } else {
+                            status = loadPreset(g_preset_slot);
+                        }
+                    }
+                }
+            } else if (g_offline_options) {
+                if (back) {
+                    g_offline_options = false;
+                    status = "";
+                } else {
+                    if (wheel != 0) move = if (wheel > 0) -1 else 1;
+                    if (move != 0) {
+                        g_option_cursor = @intCast(@mod(
+                            @as(i32, @intCast(g_option_cursor)) + move,
+                            15,
+                        ));
+                    }
+                    if (g_option_cursor < g_option_top) g_option_top = g_option_cursor;
+                    if (g_option_cursor < 13 and g_option_cursor >= g_option_top + 7)
+                        g_option_top = g_option_cursor + 1 - 7;
+                    for (0..7) |slot| {
+                        const row = g_option_top + slot;
+                        if (row >= 14) break;
+                        if (clicked and optionRect(slot).contains(hover_x, hover_y)) {
+                            g_option_cursor = row;
+                            if (clicked) confirm = true;
+                        }
+                    }
+                    if (clicked and optionGenerateRect().contains(hover_x, hover_y)) {
+                        g_option_cursor = 13;
+                        confirm = true;
+                    }
+                    if (clicked and presetOpenRect().contains(hover_x, hover_y)) {
+                        g_option_cursor = 14;
+                        confirm = true;
+                    }
+                    const delta: i32 = if (adjust != 0) adjust else 1;
+                    if (g_option_cursor == 0 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_sword, 4, delta);
+                    } else if (g_option_cursor == 1 and (adjust != 0 or confirm)) {
+                        g_option_spoiler = !g_option_spoiler;
+                    } else if (g_option_cursor == 2 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_world, 3, delta);
+                    } else if (g_option_cursor == 3 and (adjust != 0 or confirm)) {
+                        g_option_hints = !g_option_hints;
+                    } else if (g_option_cursor == 4 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_goal, 4, delta);
+                    } else if (g_option_cursor == 5 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_placement, 2, delta);
+                    } else if (g_option_cursor == 6 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_dungeon_items, 4, delta);
+                    } else if (g_option_cursor == 7 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_accessibility, 3, delta);
+                    } else if (g_option_cursor == 8 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_item_pool, 3, delta);
+                    } else if (g_option_cursor == 9 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_item_functionality, 3, delta);
+                    } else if (g_option_cursor == 10 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_sprite_choice, @intCast(g_sprite_count + 1), delta);
+                    } else if (g_option_cursor == 11 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_tower, 9, delta);
+                    } else if (g_option_cursor == 12 and (adjust != 0 or confirm)) {
+                        cycleOption(&g_option_ganon, 9, delta);
+                    } else if (g_option_cursor == 14 and confirm) {
+                        g_preset_page = true;
+                        g_preset_focus = 0;
+                        status = "";
+                    } else if (g_option_cursor == 13 and confirm) {
+                        if (generateOfflineTest()) {
+                            g_offline_options = false;
+                            screen = .alttpr;
+                            status = "SEED LOADED";
+                        } else {
+                            status = "COULD NOT GENERATE SEED";
+                        }
+                    }
+                }
+            } else {
+
+            if (g_offline_picker) {
+                if (back) {
+                    g_offline_picker = false;
+                    status = "";
+                } else {
+                    if (wheel != 0) move = if (wheel > 0) -1 else 1;
+                    const step = if (move != 0) move else adjust;
+                    if (step != 0 and g_offline_count > 0) {
+                        g_offline_cursor = @intCast(@mod(
+                            @as(i32, @intCast(g_offline_cursor)) + step,
+                            @as(i32, @intCast(g_offline_count)),
+                        ));
+                    }
+                    if (g_offline_cursor < g_offline_top) g_offline_top = g_offline_cursor;
+                    if (g_offline_cursor >= g_offline_top + kOfflineVisible)
+                        g_offline_top = g_offline_cursor + 1 - kOfflineVisible;
+
+                    for (0..kOfflineVisible) |slot| {
+                        const row = g_offline_top + slot;
+                        if (row >= g_offline_count) break;
+                        if ((hovered or clicked) and offlineRowRect(slot).contains(hover_x, hover_y)) {
+                            g_offline_cursor = row;
+                            if (clicked) confirm = true;
+                        }
+                    }
+
+                    if (confirm and g_offline_count > 0) {
+                        if (loadSeed(offlinePath(g_offline_cursor))) {
+                            g_offline_picker = false;
+                            screen = .alttpr;
+                            status = "SEED LOADED";
+                        } else {
+                            status = "COULD NOT READ THAT FILE";
+                        }
+                    }
+                }
+            } else {
             if (back) {
                 screen = .main;
                 status = "";
@@ -3247,16 +3881,29 @@ pub fn run(alloc: std.mem.Allocator, seed: ?[]const u8) !Outcome {
             }
             const step = if (move != 0) move else adjust;
             if (step != 0) {
-                g_hub_cursor = 1 - g_hub_cursor;
+                g_hub_cursor = @intCast(@mod(@as(i32, @intCast(g_hub_cursor)) + step, @as(i32, kHubItems.len)));
                 status = "";
             }
             if (confirm) {
                 if (g_hub_cursor == kHubBuiltIn) {
-                    status = "COMING SOON";
+                    refreshOfflineSprites();
+                    g_offline_options = true;
+                    g_option_cursor = 0;
+                    g_option_top = 0;
+                    status = "";
+                } else if (g_hub_cursor == kHubMySeeds) {
+                    if (refreshOfflineSeeds()) {
+                        g_offline_picker = true;
+                        status = "";
+                    } else {
+                        status = "COULD NOT READ SEEDS";
+                    }
                 } else {
                     screen = .alttpr;
                     status = "";
                 }
+            }
+            }
             }
         } else if (screen == .details) {
             if (back) {
@@ -3286,7 +3933,7 @@ pub fn run(alloc: std.mem.Allocator, seed: ?[]const u8) !Outcome {
             const n = rowCount(screen);
             const shown = visibleRows(screen);
 
-            if (hovered) {
+            if (hovered and screen != .alttpr) {
                 const v = viewOf(screen, main_cursor, list_cursor, list_top, status, dirty, assets, modal, quit_choice);
                 if (listRowAt(v, hover_y)) |row| list_cursor[li] = row;
             }

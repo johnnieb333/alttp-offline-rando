@@ -774,7 +774,7 @@ fn presentCrt(src: c.SDL_FRect) bool {
     // The tracker, crisp: the panel beside the game, or the box over it.
     if (lay) |l| {
         _ = c.SDL_SetTextureScaleMode(g_texture, c.SDL_SCALEMODE_NEAREST);
-        for ([_]?rando.Rect{ l.panel, l.overlay }) |maybe| {
+        for ([_]?rando.Rect{ l.panel, l.panel_right, l.overlay }) |maybe| {
             const p = maybe orelse continue;
             const from = c.SDL_FRect{ .x = @floatFromInt(p.x), .y = @floatFromInt(p.y), .w = @floatFromInt(p.w), .h = @floatFromInt(p.h) };
             const to = c.SDL_FRect{ .x = from.x / k, .y = from.y / k, .w = from.w / k, .h = from.h / k };
